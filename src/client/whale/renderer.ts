@@ -820,10 +820,12 @@ export function attachPixelWhale(canvas: HTMLCanvasElement, options: WhaleArtwor
     if (disposed || randomMode === enabled) return
     randomMode = enabled
     scenes = layScenes()
-    // Toggling the switch should show the new arrangement right away instead of
-    // waiting for the next automatic appearance; play() also decodes the atlas.
-    if (started === undefined && moving() && drawable()) play()
-    else resume()
+    // Only re-lay the scene. Starting a playback belongs to the layer (a click,
+    // the preview loop, the interval, or an explicit switch change): a fresh
+    // attachment is created on every conversation switch, so replaying here
+    // would show the whale even while "play immediately on conversation
+    // switch" is off. A running leap keeps painting from the new arrangement.
+    if (started !== undefined) resume()
   }
 
   function setPodOptions(options: WhalePodOptions): void {
@@ -837,21 +839,16 @@ export function attachPixelWhale(canvas: HTMLCanvasElement, options: WhaleArtwor
     podTiming = options.timing
     podSizeMin = options.sizeMin
     podSizeMax = options.sizeMax
-    if (started !== undefined && !layoutChanged) {
+    if (!layoutChanged) {
       // Only the ink changed: repaint the live frame without restarting the leap.
-      paint(performance.now())
+      if (started !== undefined) paint(performance.now())
       return
     }
-    if (started === undefined && !layoutChanged) return
-    // Re-lay the pod and replay at once, so a switch change is visible now
-    // instead of on the next automatic appearance.
-    started = undefined
+    // Re-lay the pod only, for the same reason as {@link setRandomPosition}: the
+    // layer decides when a playback starts, so mounting a new decoration never
+    // replays on its own.
     scenes = layScenes()
-    clear()
-    // play() also triggers the atlas decode, so a switch flipped before the
-    // first appearance still shows the new layout right away.
-    if (moving() && drawable()) play()
-    else resume()
+    if (started !== undefined) resume()
   }
 
   const sizeObserver = new ResizeObserver(scheduleResize)

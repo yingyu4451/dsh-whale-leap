@@ -127,6 +127,21 @@ export function WhaleLayer({ hero, children, state }: WhaleLayerProps) {
     whale.current?.setRandomPosition(randomPosition && (!hero || peek))
   }, [randomPosition, hero, peek])
 
+  // Flipping a composition switch replays once, so the change is visible now
+  // instead of on the next automatic appearance. The sync that runs when this
+  // layer mounts renders no replay: a conversation switch attaches a new
+  // decoration, and only "play immediately on conversation switch" may start a
+  // playback there (that gate lives in the setAutoPlay effect below).
+  const layoutKey = [podEnabled, depthInk, podTiming, podSizeMin, podSizeMax, randomPosition].join('|')
+  const layoutSettled = useRef(false)
+  useEffect(() => {
+    if (!layoutSettled.current) {
+      layoutSettled.current = true
+      return
+    }
+    whale.current?.play()
+  }, [layoutKey])
+
   const { autoAppear, intervalSeconds, playOnSwitch, randomInterval } = settings
   useEffect(() => {
     whale.current?.setAutoPlay(
@@ -135,6 +150,12 @@ export function WhaleLayer({ hero, children, state }: WhaleLayerProps) {
       randomInterval,
     )
   }, [autoAppear, intervalSeconds, playOnSwitch, randomInterval, hero])
+
+  // The blank home keeps its single decorative appearance when the layer
+  // appears; a started conversation never plays just for being attached.
+  useEffect(() => {
+    if (hero) whale.current?.play()
+  }, [hero])
 
   const onClick = (event: MouseEvent<HTMLDivElement>) => {
     if (isBlankClick(event)) whale.current?.play()
