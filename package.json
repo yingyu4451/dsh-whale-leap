@@ -49,6 +49,9 @@
       ]
     }
   },
+  "engines": {
+    "dsh": ">=0.2.3-alpha.3 <0.3.0-0"
+  },
   "devDependencies": {
     "@deepseek-ai/schemastery": "3.19.0",
     "esbuild": "^0.25.0",
