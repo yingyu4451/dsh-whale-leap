@@ -52,11 +52,14 @@ const MIRROR = `https://data.jsdelivr.com/v1/package/gh/${REPOSITORY}`
 /** jsDelivr's newest published manifest; a direct file download, no API involved. */
 const CDN_LATEST = `https://cdn.jsdelivr.net/gh/${REPOSITORY}@latest/package.json`
 
-/** How long one release-API request may take. */
+/** How long one release-API request may take when it is the only source. */
 const TIMEOUT_MS = 8000
 
+/** How long the API may confirm freshness while the CDN already answered. */
+const API_CONFIRM_TIMEOUT_MS = 1800
+
 /** How long a jsDelivr edge request may take; the CDN is either fast or gone. */
-const MIRROR_TIMEOUT_MS = 5000
+const MIRROR_TIMEOUT_MS = 4000
 
 /** How long one commit lookup may take; the tag fallback covers a slow API. */
 const COMMIT_TIMEOUT_MS = 4000
@@ -198,14 +201,14 @@ function newer(
  * Read the newest release, falling back to the newest version tag.
  * @returns version and release URL, a missing marker, or a short error.
  */
-async function latestRelease(): Promise<{
+async function latestRelease(options: ProbeOptions = {}): Promise<{
   version?: string
   url?: string
   missing?: boolean
   error?: string
   kind?: 'rate-limited' | 'network' | 'timeout' | 'http'
 }> {
-  const release = await probe(`${API}/releases/latest`)
+  const release = await probe(`${API}/releases/latest`, options)
   if (release.missing !== true && release.error === undefined) {
     const body = release.body
     const tag = typeof body === 'object' && body !== null ? (body as { tag_name?: unknown; html_url?: unknown }) : undefined
@@ -219,7 +222,7 @@ async function latestRelease(): Promise<{
   if (release.error !== undefined) return { error: release.error, kind: release.kind }
 
   // No release yet: tags still identify a published build.
-  const tags = await probe(`${API}/tags?per_page=30`)
+  const tags = await probe(`${API}/tags?per_page=30`, options)
   if (tags.missing === true) return { missing: true }
   if (tags.error !== undefined) return { error: tags.error, kind: tags.kind }
   if (!Array.isArray(tags.body)) return { error: 'Invalid tag document', kind: 'http' }
@@ -291,9 +294,10 @@ export async function resolveTagCommit(version: string): Promise<string | undefi
 /**
  * Ask GitHub whether a newer build exists.
  *
- * The CDN manifest answers a normal check in one edge round trip. When it is
- * unreachable, the release API and the tag mirror are read in parallel and the
- * newer answer wins, so a blocked API still produces a result. A lagging mirror
+ * The CDN manifest answers a normal check in one edge round trip. The release
+ * API is probed beside it, but only inside a short window: it confirms a release
+ * the CDN has not cached yet, and a slow or blocked API can never stall the
+ * check. The tag mirror is the last resort when both fail. A lagging source
  * never reports an older build as the newest one.
  * @param currentVersion - running build version; defaults to the compiled-in one.
  * @returns the probe result.
@@ -306,14 +310,17 @@ export async function checkForUpdate(currentVersion: string = PLUGIN_VERSION): P
       : { status: 'latest', latest: currentVersion }
   )
 
-  const cdn = await cdnRelease()
-  if (cdn.version !== undefined) return verdict(cdn.version, cdn.url)
+  // The API runs beside the CDN only to confirm a release the edge has not
+  // cached yet; its own window bounds the wait.
+  const [cdn, api] = await Promise.all([
+    cdnRelease(),
+    latestRelease({ timeoutMs: API_CONFIRM_TIMEOUT_MS, retries: 0 }),
+  ])
+  const best = newer(cdn, api)
+  if (best !== undefined) return verdict(best.version, best.url)
 
-  // The CDN is unreachable: the API is authoritative and the tag mirror is the
-  // quota-free stand-in, so read both and keep the newer answer.
-  const [api, mirror] = await Promise.all([latestRelease(), mirrorRelease()])
-  const fallback = newer(api, mirror)
-  if (fallback !== undefined) return verdict(fallback.version, fallback.url)
+  const mirror = await mirrorRelease()
+  if (mirror.version !== undefined) return verdict(mirror.version, mirror.url)
   if (api.missing === true) return { status: 'no-release' }
   const status = api.kind === 'rate-limited' || api.kind === 'network' || api.kind === 'timeout'
     ? api.kind
