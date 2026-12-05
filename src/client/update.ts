@@ -1,14 +1,15 @@
 /**
  * GitHub-release-backed update check.
  *
- * The settings page asks the public GitHub API for the latest release tag and
- * compares it with the running build. The repository is the single source of
- * truth for releases; npm publishing is optional and does not drive updates.
+ * The settings page compares the running build with the newest published tag.
+ * The repository is the single source of truth for releases; npm publishing is
+ * optional and does not drive updates.
  *
- * The API and jsDelivr's tag mirror are queried in parallel: the release API
- * answers immediately and authoritatively, while the mirror is not bound by the
- * unauthenticated API quota and can stand in when the API is rate-limited or
- * unreachable.
+ * jsDelivr answers first: its `@latest` manifest is a plain file download from
+ * an edge cache, resolves the newest tag on demand, and is neither bound by the
+ * unauthenticated GitHub API quota nor by that API's latency. The tag mirror is
+ * read beside it. Only when both mirrors fail does the check fall back to the
+ * release API.
  */
 import { PLUGIN_VERSION } from './version.js'
 
@@ -48,8 +49,17 @@ const API = `https://api.github.com/repos/${REPOSITORY}`
 /** jsDelivr's tag listing for the repository; not subject to the GitHub API quota. */
 const MIRROR = `https://data.jsdelivr.com/v1/package/gh/${REPOSITORY}`
 
-/** How long one API request may take. */
+/** jsDelivr's newest published manifest; a direct file download, no API involved. */
+const CDN_LATEST = `https://cdn.jsdelivr.net/gh/${REPOSITORY}@latest/package.json`
+
+/** How long one release-API request may take. */
 const TIMEOUT_MS = 8000
+
+/** How long a jsDelivr edge request may take; the CDN is either fast or gone. */
+const MIRROR_TIMEOUT_MS = 5000
+
+/** How long one commit lookup may take; the tag fallback covers a slow API. */
+const COMMIT_TIMEOUT_MS = 4000
 
 /** Accept plain semver triples; release tags are `v`-prefixed versions. */
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
@@ -86,17 +96,26 @@ interface Probe {
   kind?: 'rate-limited' | 'network' | 'timeout' | 'http'
 }
 
+/** Per-call transport budget. */
+interface ProbeOptions {
+  /** How long one attempt may take. */
+  timeoutMs?: number
+  /** Transport retries after the first failure. */
+  retries?: number
+}
+
 /**
  * Read one GitHub API document, retrying once on a transient transport failure.
  * @param url - endpoint returning JSON.
+ * @param options - transport budget of this probe.
  * @param attempt - retry counter for transient failures.
  * @returns the parsed body, a missing marker, or a short error.
  */
-async function probe(url: string, attempt = 0): Promise<Probe> {
+async function probe(url: string, options: ProbeOptions = {}, attempt = 0): Promise<Probe> {
   const controller = new AbortController()
   const timer = setTimeout(() => {
     controller.abort()
-  }, TIMEOUT_MS)
+  }, options.timeoutMs ?? TIMEOUT_MS)
   try {
     const response = await fetch(url, {
       signal: controller.signal,
@@ -111,9 +130,9 @@ async function probe(url: string, attempt = 0): Promise<Probe> {
   } catch (error) {
     const timedOut = error instanceof Error && error.name === 'AbortError'
     const kind = timedOut ? 'timeout' : 'network'
-    if (attempt === 0) {
+    if (attempt < (options.retries ?? 1)) {
       await new Promise(resolve => setTimeout(resolve, 600))
-      return probe(url, attempt + 1)
+      return probe(url, options, attempt + 1)
     }
     return { error: error instanceof Error ? error.message : String(error), kind }
   } finally {
@@ -129,6 +148,50 @@ async function probe(url: string, attempt = 0): Promise<Probe> {
 function tagVersion(tag: string): string | undefined {
   const version = tag.replace(/^v/iu, '')
   return VERSION_PATTERN.test(version) ? version : undefined
+}
+
+/**
+ * Read the newest published manifest from jsDelivr's edge cache.
+ *
+ * `@latest` resolves the newest tag on demand, so a fresh release is visible
+ * without the GitHub API; the request stays a plain GET for one small file.
+ * @returns the newest version and its release page, or an empty object.
+ */
+async function cdnRelease(): Promise<{ version?: string; url?: string }> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => {
+    controller.abort()
+  }, MIRROR_TIMEOUT_MS)
+  try {
+    const response = await fetch(CDN_LATEST, { signal: controller.signal, headers: { accept: 'application/json' } })
+    if (!response.ok) return {}
+    const body: unknown = await response.json()
+    const raw = typeof body === 'object' && body !== null ? (body as { version?: unknown }).version : undefined
+    const version = typeof raw === 'string' ? tagVersion(raw) : undefined
+    if (version === undefined) return {}
+    return { version, url: `${RELEASES_URL}/tag/v${version}` }
+  } catch {
+    return {}
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * Pick the newer of two mirror answers.
+ * @param left - first answer.
+ * @param right - second answer.
+ * @returns the newer answer, or `undefined` when neither found a version.
+ */
+function newer(
+  left: { version?: string; url?: string },
+  right: { version?: string; url?: string },
+): { version: string; url?: string } | undefined {
+  const found: { version: string; url?: string }[] = []
+  if (left.version !== undefined) found.push({ version: left.version, url: left.url })
+  if (right.version !== undefined) found.push({ version: right.version, url: right.url })
+  if (found.length === 0) return undefined
+  return found.reduce((best, entry) => (compareVersions(entry.version, best.version) > 0 ? entry : best))
 }
 
 /**
@@ -179,7 +242,7 @@ async function mirrorRelease(): Promise<{ version?: string; url?: string }> {
   const controller = new AbortController()
   const timer = setTimeout(() => {
     controller.abort()
-  }, TIMEOUT_MS)
+  }, MIRROR_TIMEOUT_MS)
   try {
     const response = await fetch(MIRROR, { signal: controller.signal, headers: { accept: 'application/json' } })
     if (!response.ok) return {}
@@ -212,7 +275,10 @@ async function mirrorRelease(): Promise<{ version?: string; url?: string }> {
 export async function resolveTagCommit(version: string): Promise<string | undefined> {
   if (!VERSION_PATTERN.test(version)) return undefined
   for (const ref of [`v${version}`, version]) {
-    const commit = await probe(`${API}/commits/${encodeURIComponent(ref)}`)
+    const commit = await probe(`${API}/commits/${encodeURIComponent(ref)}`, {
+      timeoutMs: COMMIT_TIMEOUT_MS,
+      retries: 0,
+    })
     if (commit.missing === true) continue
     if (commit.error !== undefined) throw new Error(commit.error)
     const document = commit.body
@@ -225,29 +291,32 @@ export async function resolveTagCommit(version: string): Promise<string | undefi
 /**
  * Ask GitHub whether a newer build exists.
  *
- * Both sources are queried in parallel. The release API wins when it answers so
- * a fresh release is reported immediately; the jsDelivr mirror covers the case
- * where the API is rate-limited or unreachable, and may lag behind by a few
- * minutes after a brand-new tag is published.
+ * The CDN manifest answers a normal check in one edge round trip. When it is
+ * unreachable, the release API and the tag mirror are read in parallel and the
+ * newer answer wins, so a blocked API still produces a result. A lagging mirror
+ * never reports an older build as the newest one.
  * @param currentVersion - running build version; defaults to the compiled-in one.
  * @returns the probe result.
  */
 export async function checkForUpdate(currentVersion: string = PLUGIN_VERSION): Promise<UpdateResult> {
+  /** Turn a found version into the probe result, never downgrading the report. */
+  const verdict = (version: string, url: string | undefined): UpdateResult => (
+    compareVersions(version, currentVersion) > 0
+      ? { status: 'available', latest: version, url }
+      : { status: 'latest', latest: currentVersion }
+  )
+
+  const cdn = await cdnRelease()
+  if (cdn.version !== undefined) return verdict(cdn.version, cdn.url)
+
+  // The CDN is unreachable: the API is authoritative and the tag mirror is the
+  // quota-free stand-in, so read both and keep the newer answer.
   const [api, mirror] = await Promise.all([latestRelease(), mirrorRelease()])
-  let result: { version: string; url?: string }
-  if (api.version !== undefined) {
-    result = { version: api.version, url: api.url }
-  } else if (mirror.version !== undefined) {
-    result = mirror
-  } else if (api.missing === true) {
-    return { status: 'no-release' }
-  } else {
-    const status = api.kind === 'rate-limited' || api.kind === 'network' || api.kind === 'timeout'
-      ? api.kind
-      : 'failed'
-    return { status, error: api.error ?? 'Unknown release error' }
-  }
-  return compareVersions(result.version, currentVersion) > 0
-    ? { status: 'available', latest: result.version, url: result.url }
-    : { status: 'latest', latest: result.version, url: result.url }
+  const fallback = newer(api, mirror)
+  if (fallback !== undefined) return verdict(fallback.version, fallback.url)
+  if (api.missing === true) return { status: 'no-release' }
+  const status = api.kind === 'rate-limited' || api.kind === 'network' || api.kind === 'timeout'
+    ? api.kind
+    : 'failed'
+  return { status, error: api.error ?? 'Unknown release error' }
 }

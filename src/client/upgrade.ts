@@ -232,17 +232,22 @@ export async function runUpgrade(
   let commit: string | undefined
   try {
     commit = await resolve(version)
-  } catch (error) {
-    return failure(version, error instanceof Error ? error.message : 'resolve-failed')
+  } catch {
+    // The commits API is the slowest hop of an upgrade. Installing the release
+    // tag is still exact for a published release, so an unreachable or
+    // rate-limited API no longer fails the swap.
+    commit = undefined
   }
-  if (commit === undefined || !FULL_COMMIT.test(commit)) return failure(version, 'commit-unresolved')
-  const spec = `${GIT_SPEC}#${commit.toLowerCase()}`
+  const pinned = commit !== undefined && FULL_COMMIT.test(commit)
+  const spec = pinned && commit !== undefined
+    ? `${GIT_SPEC}#${commit.toLowerCase()}`
+    : `${GIT_SPEC}#v${version}`
   const previousSpec = options.previousSpec ?? bundle.source ?? GIT_SPEC
 
   // A pinned Git install is update-eligible: let the manager run its own
   // rollback-aware path. Anything else (our unpinned GitHub install) has to be
   // replaced by hand because the manager refuses to update an unpinned source.
-  if (bundle.update === 'git') {
+  if (pinned && bundle.update === 'git') {
     try {
       const updated = await manager.updateBundle(PACKAGE_NAME, version, { spec, requestId })
       if (!updated.ok) return failure(version, updated.error.code ?? 'update-failed')

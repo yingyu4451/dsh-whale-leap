@@ -20,7 +20,7 @@ Live preview hides the settings dialog and replays the whale in the real convers
 - **Running icon** — replaces the small fish beside the “Deep diving” status with a pixel whale. Motions: swim, explore, home swim and sway; icon/text colours, sizes (8–28 px / 11–20 px), offsets and swing amplitude are adjustable.
 - **Accordion settings** — dependent options live under their parent switch: expanded automatically when the parent is on, collapsed when it is off, and can be peeked at any time with the chevron next to the parent while the children stay disabled.
 - **Settings are the preview** — all appearance controls are tuned in the floating panel, which sits on a frosted, outlined surface so it reads clearly against the page. `Esc` or *Back to settings* restores the settings dialog.
-- **One-click upgrade** — *Check for updates* queries the GitHub release and the jsDelivr mirror in parallel. *Upgrade* resolves the tag to its commit and reinstalls the plugin through the DSH plugin manager, rolling back if the install fails. The restart prompt matches the shell: restart `dsh web` in a browser, restart the DSH app on desktop.
+- **One-click upgrade** — *Check for updates* reads jsDelivr's edge-cached latest manifest first and falls back to the GitHub release API only when the mirror is unreachable. *Upgrade* resolves the tag to its commit (falling back to the tag itself when the lookup is slow) and reinstalls the plugin through the DSH plugin manager, rolling back if the install fails. The restart prompt matches the shell: restart `dsh web` in a browser, restart the DSH app on desktop.
 - **Daily check** — the first time the Whale Leap settings are opened each day, the update check runs once; same-day revisits stay quiet.
 - **Eight locales** out of the box: 简体中文, English, 日本語, Español, Français, Deutsch, Русский, Português.
 
@@ -43,7 +43,7 @@ After rebuilding, copy the new build over `$DSH_HOME/profiles/<profile>/node_mod
 
 ## Update
 
-The settings header shows the current version and a **Check for updates** button. When a newer version is found, an **Upgrade** button appears: it resolves the release tag to its commit and reinstalls that exact revision through the DSH plugin manager (a failed install rolls back automatically). Restart `dsh web` afterwards to load the new build. If the plugin manager is unavailable or the check fails, the row keeps a link to the release page and distinguishes rate limiting, network errors and timeouts.
+The settings header shows the current version and a **Check for updates** button. The check reads jsDelivr's edge-cached manifest, so it does not wait on the GitHub API. When a newer version is found, an **Upgrade** button appears: it resolves the release tag to its commit and reinstalls that exact revision through the DSH plugin manager, falling back to the tag itself when the lookup times out (a failed install rolls back automatically). Restart `dsh web` afterwards to load the new build. If the plugin manager is unavailable or the check fails, the row keeps a link to the release page and distinguishes rate limiting, network errors and timeouts.
 
 ## Settings
 
